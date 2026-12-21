@@ -13,7 +13,7 @@
 // Musik (alle apps kan bruge den, fx Slomo):
 //   GET  /music/search?q=…&limit=5&country=dk -> { ok, q, tracks: [{ id, title, artist, album, art, preview, ms, url }] }
 //   GET  /music/audio?id=<id> (eller ?q=…)    -> 30-sek. smagsprøve (audio/mp4) med CORS, så en webapp kan bearbejde lyden
-//   Feltet "music" i et rum: { q, at, src, id, title, artist, album, art, preview, ok }
+//   Feltet "music" i et rum: { q, at, src, id, title, artist, album, art, preview, ok, alts: [{ id, title, artist, art }] }
 //     - POST music { q, at } uden id: relæet slår sangen op og skriver resultatet (samme at).
 //     - POST google { q, at, via:"keys" } (SecretKeys): relæet laver også "music" ud fra teksten.
 //
@@ -183,18 +183,51 @@ async function itunes(path: string): Promise<Track[]> {
   return out;
 }
 
+// Tilskueren skriver ofte kun begyndelsen ("blind") og trykker så på Spotifys forslag.
+// Derfor hentes 25 hits, og sange hvor hvert ord matcher begyndelsen af et ord i titel/kunstner kommer først
+// (titel først, så kunstner), ellers iTunes' egen rækkefølge (popularitet).
+const fold = (s: string) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N} ]/gu, ' ');
+function rankTracks(q: string, tracks: Track[]): Track[] {
+  const toks = fold(q).split(/\s+/).filter(Boolean);
+  if (!toks.length) return tracks;
+  const score = (t: Track, i: number) => {
+    const tw = fold(t.title).split(/\s+/).filter(Boolean), aw = fold(t.artist).split(/\s+/).filter(Boolean);
+    const all = tw.concat(aw);
+    let s = 0;
+    if (toks.every((k) => all.some((w) => w.startsWith(k)))) s += 100;
+    if (toks.every((k) => tw.some((w) => w.startsWith(k)))) s += 30;
+    if (fold(t.title).trim().startsWith(toks.join(' '))) s += 40;
+    if (/karaoke|instrumental|tribute|cover|remix|sped up|slowed/i.test(t.title + ' ' + t.album)) s -= 25;
+    return s - i * 0.8; // iTunes' rækkefølge som tiebreak
+  };
+  const seen = new Set<string>();
+  return tracks.map((t, i) => ({ t, s: score(t, i) })).sort((a, b) => b.s - a.s).map((x) => x.t)
+    .filter((t) => { const k = fold(t.title + '|' + t.artist); if (seen.has(k)) return false; seen.add(k); return true; });
+}
+
 async function searchMusic(qRaw: string, limit = 5, country = 'dk'): Promise<Track[]> {
   const q = normQ(qRaw);
   if (!q) return [];
   const key = `${country}|${limit}|${q.toLowerCase()}`;
   const hit = searchCache.get(key);
   if (hit && Date.now() - hit.at < SEARCH_TTL) return hit.tracks;
-  const path = (c: string) => `search?term=${encodeURIComponent(q)}&media=music&entity=song&limit=${limit}&country=${c}`;
-  let tracks = await itunes(path(country));
-  if (!tracks.length && country !== 'us') tracks = await itunes(path('us'));
+  const path = (c: string, term: string) => `search?term=${encodeURIComponent(term)}&media=music&entity=song&limit=25&country=${c}`;
+  let raw = await itunes(path(country, q));
+  if (!raw.length && country !== 'us') raw = await itunes(path('us', q));
+  // Halvt sidste ord ("blinding lig"): prøv også uden det, og lad rangeringen vælge
+  const words = q.split(' ');
+  if (words.length > 1 && !rankTracks(q, raw).some((t) => score1(q, t))) {
+    try { raw = raw.concat(await itunes(path(country, words.slice(0, -1).join(' ')))); } catch { /* behold */ }
+  }
+  const tracks = rankTracks(q, raw).slice(0, limit);
   searchCache.set(key, { at: Date.now(), tracks });
   trim(searchCache, 500);
   return tracks;
+}
+function score1(q: string, t: Track) {
+  const toks = fold(q).split(/\s+/).filter(Boolean);
+  const all = fold(t.title + ' ' + t.artist).split(/\s+/);
+  return toks.every((k) => all.some((w) => w.startsWith(k)));
 }
 
 async function trackFor(id: number | null, q: string | null): Promise<Track | null> {
@@ -236,13 +269,16 @@ async function audioResponse(url: URL): Promise<Response> {
 async function resolveMusic(r: Room, q: string, at: number, src: string) {
   const qq = normQ(q);
   if (!qq) return;
-  let t: Track | null = null;
-  try { t = (await searchMusic(qq, 5))[0] ?? null; } catch { t = null; }
+  let list: Track[] = [];
+  try { list = await searchMusic(qq, 5); } catch { list = []; }
+  const t = list[0] ?? null;
   const cur = r.state.music as { at?: number } | undefined;
   if (cur && typeof cur.at === 'number' && cur.at > at) return;
+  // alts = de 5 bedste bud, så magikeren kan skifte med ét tryk (dashboard / Slomo), hvis tilskueren valgte et forslag i Spotify
+  const alts = list.map((x) => ({ id: x.id, title: x.title, artist: x.artist, art: x.art.replace('600x600', '100x100') }));
   const music = t
-    ? { q: qq, at, src, ok: true, id: t.id, title: t.title, artist: t.artist, album: t.album, art: t.art, preview: t.preview, ms: t.ms }
-    : { q: qq, at, src, ok: false };
+    ? { q: qq, at, src, ok: true, id: t.id, title: t.title, artist: t.artist, album: t.album, art: t.art, preview: t.preview, ms: t.ms, alts }
+    : { q: qq, at, src, ok: false, alts };
   apply(r, { music }, 'musik');
 }
 
