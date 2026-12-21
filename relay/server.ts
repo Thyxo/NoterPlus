@@ -10,6 +10,13 @@
 //   GET  /status          -> alle rum: hvem lytter/henter, felter, seneste beskeder (til dashboardet)
 //   GET  /status/:rum     -> ét rum: state, lyttere, hvem der er set, log (opretter ikke rummet)
 //
+// Musik (alle apps kan bruge den, fx Slomo):
+//   GET  /music/search?q=…&limit=5&country=dk -> { ok, q, tracks: [{ id, title, artist, album, art, preview, ms, url }] }
+//   GET  /music/audio?id=<id> (eller ?q=…)    -> 30-sek. smagsprøve (audio/mp4) med CORS, så en webapp kan bearbejde lyden
+//   Feltet "music" i et rum: { q, at, src, id, title, artist, album, art, preview, ok }
+//     - POST music { q, at } uden id: relæet slår sangen op og skriver resultatet (samme at).
+//     - POST google { q, at, via:"keys" } (SecretKeys): relæet laver også "music" ud fra teksten.
+//
 // Afsenderen genkendes på User-Agent ("Keyboard/1 CFNetwork …" = Keyboard) eller ?c=navn.
 //
 // Et felt, der er et objekt med "at" (ms), overskrives kun af en nyere værdi.
@@ -142,6 +149,120 @@ function summary(id: string, r: Room, full: boolean) {
   return full ? { ...base, state: r.state, log: r.log } : { ...base, log: r.log.slice(-5) };
 }
 
+// ---------- Musik ----------
+
+type Track = { id: number; title: string; artist: string; album: string; art: string; preview: string; ms: number; url: string };
+const searchCache = new Map<string, { at: number; tracks: Track[] }>();
+const trackById = new Map<number, Track>();
+const audioCache = new Map<number, { at: number; buf: ArrayBuffer; type: string }>();
+const AUDIO_MAX = 40;
+const SEARCH_TTL = 6 * 3600_000;
+
+const normQ = (q: string) => q.replace(/[\u200b-\u200f\u2060\ufeff]/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
+
+function trim<K, V>(m: Map<K, V>, max: number) {
+  while (m.size > max) m.delete(m.keys().next().value as K);
+}
+
+function toTrack(x: Record<string, unknown>): Track | null {
+  if (typeof x.previewUrl !== 'string' || typeof x.trackId !== 'number') return null;
+  const art = typeof x.artworkUrl100 === 'string' ? x.artworkUrl100.replace(/\/\d+x\d+bb\./, '/600x600bb.') : '';
+  return {
+    id: x.trackId, title: String(x.trackName ?? ''), artist: String(x.artistName ?? ''), album: String(x.collectionName ?? ''),
+    art, preview: x.previewUrl, ms: Number(x.trackTimeMillis ?? 0), url: String(x.trackViewUrl ?? ''),
+  };
+}
+
+async function itunes(path: string): Promise<Track[]> {
+  const res = await fetch('https://itunes.apple.com/' + path, { headers: { 'User-Agent': 'magic-relay/1' }, signal: AbortSignal.timeout(8000) });
+  if (!res.ok) throw new Error('itunes ' + res.status);
+  const data = (await res.json()) as { results?: Record<string, unknown>[] };
+  const out: Track[] = [];
+  for (const x of data.results ?? []) { const t = toTrack(x); if (t) { out.push(t); trackById.set(t.id, t); } }
+  trim(trackById, 2000);
+  return out;
+}
+
+async function searchMusic(qRaw: string, limit = 5, country = 'dk'): Promise<Track[]> {
+  const q = normQ(qRaw);
+  if (!q) return [];
+  const key = `${country}|${limit}|${q.toLowerCase()}`;
+  const hit = searchCache.get(key);
+  if (hit && Date.now() - hit.at < SEARCH_TTL) return hit.tracks;
+  const path = (c: string) => `search?term=${encodeURIComponent(q)}&media=music&entity=song&limit=${limit}&country=${c}`;
+  let tracks = await itunes(path(country));
+  if (!tracks.length && country !== 'us') tracks = await itunes(path('us'));
+  searchCache.set(key, { at: Date.now(), tracks });
+  trim(searchCache, 500);
+  return tracks;
+}
+
+async function trackFor(id: number | null, q: string | null): Promise<Track | null> {
+  if (id) {
+    const t = trackById.get(id);
+    if (t) return t;
+    const r = await itunes(`lookup?id=${id}&country=dk`);
+    if (r[0]) return r[0];
+    return (await itunes(`lookup?id=${id}&country=us`))[0] ?? null;
+  }
+  if (q) return (await searchMusic(q, 5))[0] ?? null;
+  return null;
+}
+
+async function audioResponse(url: URL): Promise<Response> {
+  const id = Number(url.searchParams.get('id')) || null;
+  const q = url.searchParams.get('q');
+  let t: Track | null = null;
+  try { t = await trackFor(id, q); } catch { return json({ error: 'search failed' }, 502); }
+  if (!t) return json({ error: 'no track' }, 404);
+  let a = audioCache.get(t.id);
+  if (!a) {
+    const host = new URL(t.preview).hostname;
+    if (!/(\.apple\.com|\.mzstatic\.com)$/.test(host)) return json({ error: 'bad host' }, 400);
+    try {
+      const res = await fetch(t.preview, { signal: AbortSignal.timeout(15000) });
+      if (!res.ok) return json({ error: 'audio ' + res.status }, 502);
+      a = { at: Date.now(), buf: await res.arrayBuffer(), type: res.headers.get('content-type') || 'audio/mp4' };
+    } catch { return json({ error: 'audio failed' }, 502); }
+    audioCache.set(t.id, a);
+    trim(audioCache, AUDIO_MAX);
+  }
+  return new Response(a.buf, {
+    headers: { ...CORS, 'Content-Type': a.type, 'Cache-Control': 'public, max-age=86400', 'X-Track-Id': String(t.id) },
+  });
+}
+
+// Slår sangen op og skriver "music" i rummet, medmindre en nyere forespørgsel er kommet imens.
+async function resolveMusic(r: Room, q: string, at: number, src: string) {
+  const qq = normQ(q);
+  if (!qq) return;
+  let t: Track | null = null;
+  try { t = (await searchMusic(qq, 5))[0] ?? null; } catch { t = null; }
+  const cur = r.state.music as { at?: number } | undefined;
+  if (cur && typeof cur.at === 'number' && cur.at > at) return;
+  const music = t
+    ? { q: qq, at, src, ok: true, id: t.id, title: t.title, artist: t.artist, album: t.album, art: t.art, preview: t.preview, ms: t.ms }
+    : { q: qq, at, src, ok: false };
+  apply(r, { music }, 'musik');
+}
+
+function musicTriggers(r: Room, patch: Record<string, unknown>) {
+  const m = patch.music as { q?: unknown; at?: unknown; id?: unknown; src?: unknown; ok?: unknown } | null | undefined;
+  if (m && typeof m === 'object' && typeof m.q === 'string' && m.id == null && m.ok == null) {
+    const at = typeof m.at === 'number' ? m.at : Date.now();
+    void resolveMusic(r, m.q, at, typeof m.src === 'string' ? m.src.slice(0, 16) : 'app');
+    return;
+  }
+  const g = patch.google as { q?: unknown; at?: unknown; via?: unknown } | null | undefined;
+  if (g && typeof g === 'object' && g.via === 'keys' && typeof g.q === 'string' && normQ(g.q).length >= 2) {
+    const at = typeof g.at === 'number' ? g.at : Date.now();
+    const cur = r.state.music as { q?: string; at?: number; ok?: boolean } | undefined;
+    if (cur && typeof cur.at === 'number' && cur.at > at) return;
+    if (cur && cur.q === normQ(g.q) && cur.ok) return;
+    void resolveMusic(r, g.q, at, 'keys');
+  }
+}
+
 export async function handle(req: Request): Promise<Response> {
   const url = new URL(req.url);
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
@@ -156,6 +277,14 @@ export async function handle(req: Request): Promise<Response> {
     const r = rooms.get(id);
     return json({ ok: true, now: Date.now(), started: STARTED, room: r ? summary(id, r, true) : null });
   }
+  if (url.pathname === '/music/search') {
+    const q = url.searchParams.get('q') || '';
+    const limit = Math.min(25, Math.max(1, Number(url.searchParams.get('limit')) || 5));
+    const country = (url.searchParams.get('country') || 'dk').replace(/[^a-z]/gi, '').slice(0, 2).toLowerCase() || 'dk';
+    try { return json({ ok: true, q: normQ(q), tracks: await searchMusic(q, limit, country) }); }
+    catch { return json({ ok: false, q: normQ(q), tracks: [] }, 502); }
+  }
+  if (url.pathname === '/music/audio') return audioResponse(url);
   const m = url.pathname.match(/^\/r\/([a-zA-Z0-9-]{3,40})(\/events)?\/?$/);
   if (!m) return json({ error: 'not found' }, 404);
   const id = m[1].toLowerCase();
@@ -185,6 +314,7 @@ export async function handle(req: Request): Promise<Response> {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return json({ error: 'expected object' }, 400);
     markSeen(r, who, 'skriver');
     apply(r, patch as Record<string, unknown>, who);
+    musicTriggers(r, patch as Record<string, unknown>);
     if (Math.random() < 0.05) sweep();
     return json({ rev: r.rev, state: r.state });
   }
