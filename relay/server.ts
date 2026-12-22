@@ -151,10 +151,11 @@ function summary(id: string, r: Room, full: boolean) {
 
 // ---------- Musik ----------
 
-type Track = { id: number; title: string; artist: string; album: string; art: string; preview: string; ms: number; url: string };
+type Id = number | string; // iTunes = tal, Deezer = "d123"
+type Track = { id: Id; pop?: number; title: string; artist: string; album: string; art: string; preview: string; ms: number; url: string };
 const searchCache = new Map<string, { at: number; tracks: Track[] }>();
-const trackById = new Map<number, Track>();
-const audioCache = new Map<number, { at: number; buf: ArrayBuffer; type: string }>();
+const trackById = new Map<Id, Track>();
+const audioCache = new Map<Id, { at: number; buf: ArrayBuffer; type: string }>();
 const AUDIO_MAX = 40;
 const SEARCH_TTL = 6 * 3600_000;
 
@@ -183,57 +184,95 @@ async function itunes(path: string): Promise<Track[]> {
   return out;
 }
 
-// Tilskueren skriver ofte kun begyndelsen ("blind") og trykker så på Spotifys forslag.
-// Derfor hentes 25 hits, og sange hvor hvert ord matcher begyndelsen af et ord i titel/kunstner kommer først
-// (titel først, så kunstner), ellers iTunes' egen rækkefølge (popularitet).
-const fold = (s: string) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N} ]/gu, ' ');
-function rankTracks(q: string, tracks: Track[]): Track[] {
-  const toks = fold(q).split(/\s+/).filter(Boolean);
-  if (!toks.length) return tracks;
-  const score = (t: Track, i: number) => {
-    const tw = fold(t.title).split(/\s+/).filter(Boolean), aw = fold(t.artist).split(/\s+/).filter(Boolean);
-    const all = tw.concat(aw);
-    let s = 0;
-    if (toks.every((k) => all.some((w) => w.startsWith(k)))) s += 100;
-    if (toks.every((k) => tw.some((w) => w.startsWith(k)))) s += 30;
-    if (fold(t.title).trim().startsWith(toks.join(' '))) s += 40;
-    if (/karaoke|instrumental|tribute|cover|remix|sped up|slowed/i.test(t.title + ' ' + t.album)) s -= 25;
-    return s - i * 0.8; // iTunes' rækkefølge som tiebreak
+// Deezer bruges, fordi den kender popularitet (rank 0…1.000.000) og finder sange ud fra halve ord.
+function dzTrack(x: Record<string, any>): Track | null {
+  if (typeof x?.id !== 'number' || !x.preview || !x.title) return null;
+  return {
+    id: 'd' + x.id, pop: Math.min(1, Number(x.rank ?? 0) / 1e6), title: String(x.title), artist: String(x.artist?.name ?? ''),
+    album: String(x.album?.title ?? ''), art: String(x.album?.cover_big ?? ''), preview: String(x.preview),
+    ms: Number(x.duration ?? 0) * 1000, url: String(x.link ?? ''),
   };
-  const seen = new Set<string>();
-  return tracks.map((t, i) => ({ t, s: score(t, i) })).sort((a, b) => b.s - a.s).map((x) => x.t)
-    .filter((t) => { const k = fold(t.title + '|' + t.artist); if (seen.has(k)) return false; seen.add(k); return true; });
+}
+async function deezer(path: string): Promise<Record<string, any>> {
+  const res = await fetch('https://api.deezer.com/' + path, { headers: { 'User-Agent': 'magic-relay/1' }, signal: AbortSignal.timeout(5000) });
+  if (!res.ok) throw new Error('deezer ' + res.status);
+  return (await res.json()) as Record<string, any>;
+}
+async function deezerSearch(q: string): Promise<Track[]> {
+  const d = await deezer(`search?q=${encodeURIComponent(q)}&limit=30`);
+  const out: Track[] = [];
+  for (const x of d.data ?? []) { const t = dzTrack(x); if (t) { out.push(t); trackById.set(t.id, t); } }
+  return out;
+}
+
+// Tilskueren skriver ofte kun begyndelsen ("blind") og trykker så på Spotifys forslag. Derfor vinder den mest
+// populære sang, hvor alle ord er begyndelsen af et ord i titel eller kunstner. Findes der ingen, tages det bedste hit.
+const fold = (s: string) => s.toLowerCase().replace(/ø/g, 'o').replace(/æ/g, 'ae').normalize('NFD').replace(/[\u0300-\u036f'’]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const words = (s: string) => fold(s).split(' ').filter(Boolean);
+const core = (title: string) => fold(title.replace(/[([].*$/, '').replace(/\s-\s.*$/, '')) || fold(title);
+// Remix, live, akustisk … står i parentes eller efter en bindestreg og er en anden lyd end originalen
+const variant = (title: string) => (/remix|acoustic|akustisk|\blive\b|version|mix\b|\bedit\b|demo|toppen af poppen/i.exec(title.slice(title.search(/[([]|\s-\s/) >= 0 ? title.search(/[([]|\s-\s/) : title.length)) || [''])[0].toLowerCase();
+const songKey = (t: Track) => core(t.title) + '|' + words(t.artist).slice(0, 2).join(' ') + '|' + variant(t.title);
+const FAKE = /karaoke|instrumental|tribute|made famous|originally performed|in the style of|cover|remix|sped up|slowed|nightcore|8d|lullaby|ringtone/i;
+
+function matches(q: string, t: Track): boolean {
+  const all = words(t.title + ' ' + t.artist);
+  return words(q).every((k) => all.some((w) => w.startsWith(k)));
+}
+
+function rankTracks(q: string, lists: Track[][]): Track[] {
+  const best = new Map<string, { t: Track; s: number; pop: number }>();
+  const qf = fold(q);
+  for (const list of lists) list.forEach((t, i) => {
+    const pop = t.pop ?? Math.max(0.1, 0.5 - i * 0.03); // iTunes har ingen popularitet: brug rækkefølgen
+    let s = pop * 100;
+    if (matches(q, t)) s += 200;
+    if (qf.length >= 4 && (core(t.title) === qf || fold(t.title + ' ' + t.artist).startsWith(qf + ' ') && qf.includes(' '))) s += 15;
+    if (FAKE.test(t.title + ' ' + t.album + ' ' + t.artist) && !FAKE.test(q)) s -= 80;
+    else if (variant(t.title)) s -= 25;
+    const k = songKey(t), old = best.get(k);
+    if (!old) best.set(k, { t, s, pop });
+    else {
+      // Samme sang begge steder: højeste score, men helst iTunes' lydfil (Deezers links udløber)
+      const t2 = typeof old.t.id === 'number' ? old.t : typeof t.id === 'number' ? t : s > old.s ? t : old.t;
+      best.set(k, { t: t2, s: Math.max(s, old.s), pop });
+    }
+  });
+  return [...best.values()].sort((a, b) => b.s - a.s).map((x) => x.t);
 }
 
 async function searchMusic(qRaw: string, limit = 5, country = 'dk'): Promise<Track[]> {
   const q = normQ(qRaw);
   if (!q) return [];
-  const key = `${country}|${limit}|${q.toLowerCase()}`;
+  const key = `${country}|${q.toLowerCase()}`;
   const hit = searchCache.get(key);
-  if (hit && Date.now() - hit.at < SEARCH_TTL) return hit.tracks;
-  const path = (c: string, term: string) => `search?term=${encodeURIComponent(term)}&media=music&entity=song&limit=25&country=${c}`;
-  let raw = await itunes(path(country, q));
-  if (!raw.length && country !== 'us') raw = await itunes(path('us', q));
-  // Halvt sidste ord ("blinding lig"): prøv også uden det, og lad rangeringen vælge
-  const words = q.split(' ');
-  if (words.length > 1 && !rankTracks(q, raw).some((t) => score1(q, t))) {
-    try { raw = raw.concat(await itunes(path(country, words.slice(0, -1).join(' ')))); } catch { /* behold */ }
+  if (hit && Date.now() - hit.at < SEARCH_TTL) return hit.tracks.slice(0, limit);
+  let failed = 0;
+  const get = async (term: string) => Promise.all([
+    deezerSearch(term).catch(() => { failed++; return [] as Track[]; }),
+    itunes(`search?term=${encodeURIComponent(term)}&media=music&entity=song&limit=25&country=${country}`).catch(() => { failed++; return [] as Track[]; }),
+  ]);
+  const lists: Track[][] = await get(q);
+  // Intet, der passer (slåfejl eller halvt ord): fjern et ord ad gangen bagfra, så der altid kommer en sang
+  const ws = q.split(' ');
+  for (let n = ws.length - 1; n >= 1 && n >= ws.length - 3 && !lists.flat().some((t) => matches(q, t)); n--) {
+    lists.push(...(await get(ws.slice(0, n).join(' '))));
   }
-  const tracks = rankTracks(q, raw).slice(0, limit);
-  searchCache.set(key, { at: Date.now(), tracks });
-  trim(searchCache, 500);
-  return tracks;
-}
-function score1(q: string, t: Track) {
-  const toks = fold(q).split(/\s+/).filter(Boolean);
-  const all = fold(t.title + ' ' + t.artist).split(/\s+/);
-  return toks.every((k) => all.some((w) => w.startsWith(k)));
+  const tracks = rankTracks(q, lists).slice(0, 25);
+  if (!tracks.length && failed) throw new Error('search failed');
+  if (!failed) { searchCache.set(key, { at: Date.now(), tracks }); trim(searchCache, 500); }
+  return tracks.slice(0, limit);
 }
 
-async function trackFor(id: number | null, q: string | null): Promise<Track | null> {
+async function trackFor(id: Id | null, q: string | null, fresh = false): Promise<Track | null> {
   if (id) {
     const t = trackById.get(id);
-    if (t) return t;
+    if (t && !fresh) return t;
+    if (typeof id === 'string') {
+      const d = dzTrack(await deezer('track/' + id.slice(1)));
+      if (d) trackById.set(d.id, d);
+      return d;
+    }
     const r = await itunes(`lookup?id=${id}&country=dk`);
     if (r[0]) return r[0];
     return (await itunes(`lookup?id=${id}&country=us`))[0] ?? null;
@@ -242,21 +281,29 @@ async function trackFor(id: number | null, q: string | null): Promise<Track | nu
   return null;
 }
 
+async function loadAudio(t: Track) {
+  const host = new URL(t.preview).hostname;
+  if (!/(\.apple\.com|\.mzstatic\.com|\.dzcdn\.net)$/.test(host)) throw new Error('bad host');
+  const res = await fetch(t.preview, { signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error('audio ' + res.status);
+  return { at: Date.now(), buf: await res.arrayBuffer(), type: res.headers.get('content-type') || 'audio/mp4' };
+}
+
 async function audioResponse(url: URL): Promise<Response> {
-  const id = Number(url.searchParams.get('id')) || null;
+  const rawId = url.searchParams.get('id') || '';
+  const id: Id | null = /^d\d+$/.test(rawId) ? rawId : Number(rawId) || null;
   const q = url.searchParams.get('q');
   let t: Track | null = null;
   try { t = await trackFor(id, q); } catch { return json({ error: 'search failed' }, 502); }
   if (!t) return json({ error: 'no track' }, 404);
   let a = audioCache.get(t.id);
   if (!a) {
-    const host = new URL(t.preview).hostname;
-    if (!/(\.apple\.com|\.mzstatic\.com)$/.test(host)) return json({ error: 'bad host' }, 400);
-    try {
-      const res = await fetch(t.preview, { signal: AbortSignal.timeout(15000) });
-      if (!res.ok) return json({ error: 'audio ' + res.status }, 502);
-      a = { at: Date.now(), buf: await res.arrayBuffer(), type: res.headers.get('content-type') || 'audio/mp4' };
-    } catch { return json({ error: 'audio failed' }, 502); }
+    try { a = await loadAudio(t); }
+    catch {
+      // Udløbet link: slå sangen op igen og prøv én gang til
+      try { t = (await trackFor(t.id, null, true)) ?? t; a = await loadAudio(t); }
+      catch { return json({ error: 'audio failed' }, 502); }
+    }
     audioCache.set(t.id, a);
     trim(audioCache, AUDIO_MAX);
   }
@@ -275,11 +322,18 @@ async function resolveMusic(r: Room, q: string, at: number, src: string) {
   const cur = r.state.music as { at?: number } | undefined;
   if (cur && typeof cur.at === 'number' && cur.at > at) return;
   // alts = de 5 bedste bud, så magikeren kan skifte med ét tryk (dashboard / Slomo), hvis tilskueren valgte et forslag i Spotify
-  const alts = list.map((x) => ({ id: x.id, title: x.title, artist: x.artist, art: x.art.replace('600x600', '100x100') }));
+  const alts = list.map((x) => ({ id: x.id, title: x.title, artist: x.artist, art: x.art.replace('600x600', '100x100').replace('500x500', '120x120') }));
   const music = t
     ? { q: qq, at, src, ok: true, id: t.id, title: t.title, artist: t.artist, album: t.album, art: t.art, preview: t.preview, ms: t.ms, alts }
     : { q: qq, at, src, ok: false, alts };
   apply(r, { music }, 'musik');
+  if (t) void warmAudio(t);
+}
+
+// Hent lyden med det samme, så siden får den uden ventetid
+async function warmAudio(t: Track) {
+  if (audioCache.has(t.id)) return;
+  try { audioCache.set(t.id, await loadAudio(t)); trim(audioCache, AUDIO_MAX); } catch { /* siden prøver selv igen */ }
 }
 
 function musicTriggers(r: Room, patch: Record<string, unknown>) {
@@ -294,7 +348,8 @@ function musicTriggers(r: Room, patch: Record<string, unknown>) {
     const at = typeof g.at === 'number' ? g.at : Date.now();
     const cur = r.state.music as { q?: string; at?: number; ok?: boolean } | undefined;
     if (cur && typeof cur.at === 'number' && cur.at > at) return;
-    if (cur && cur.q === normQ(g.q) && cur.ok) return;
+    // retur + luk giver samme tekst to gange: behold (også et bud, magikeren selv har valgt)
+    if (cur && cur.q === normQ(g.q) && cur.ok && at - (cur.at ?? 0) < 10 * 60_000) return;
     void resolveMusic(r, g.q, at, 'keys');
   }
 }
@@ -359,3 +414,15 @@ export async function handle(req: Request): Promise<Response> {
 
 Bun.serve({ port: Number(Bun.env.PORT || 3000), idleTimeout: 255, fetch: handle });
 console.log('magic relay klar på port', Bun.env.PORT || 3000);
+
+// Selvtest i loggen ved start: viser, at sangsøgning og lyd virker herfra
+void (async () => {
+  for (const q of ['blind', 'shape of y', 'shape of you ed sheeran', 'bohem', 'dancing q', 'ed sheeran', 'viva la', 'hjem fra', 'mr brightsde']) {
+    try { console.log('musik-test', q, '->', (await searchMusic(q, 5)).map((t) => `${t.title} / ${t.artist} [${t.id}]`).join(' | ')); }
+    catch (e) { console.log('musik-test', q, 'FEJL', String(e)); }
+  }
+  for (const f of [() => deezerSearch('blinding lights'), () => itunes('search?term=blinding%20lights&media=music&entity=song&limit=2&country=dk')]) {
+    try { const t = (await f())[0]; const a = await loadAudio(t); console.log('lyd-test', t.id, a.type, a.buf.byteLength); }
+    catch (e) { console.log('lyd-test FEJL', String(e)); }
+  }
+})();
