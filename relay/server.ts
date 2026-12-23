@@ -17,9 +17,17 @@
 //     - POST music { q, at } uden id: relæet slår sangen op og skriver resultatet (samme at).
 //     - POST google { q, at, via:"keys" } (SecretKeys): relæet laver også "music" ud fra teksten.
 //
+// Personer (SecretKeys, Fake Google):
+//   GET  /person/search?q=de morgan -> { ok, q, weak, people: [{ id, name, desc }] }
+//   Feltet "person" i et rum: { q, at, ok, id, name, desc, full, weak, alts: [{ id, name, desc }] }
+//     - POST google { q, at } (ikke via:"cursor"): relæet finder de mest kendte personer ud fra en del af navnet.
+//     - full = de skrev hele navnet, weak = usikkert gæt (ordet er mere kendt som noget andet, eller kun begyndt)
+//
 // Afsenderen genkendes på User-Agent ("Keyboard/1 CFNetwork …" = Keyboard) eller ?c=navn.
 //
 // Et felt, der er et objekt med "at" (ms), overskrives kun af en nyere værdi.
+//
+// Railway kører filen som .tsx: skriv ikke generiske pilefunktioner (<T>() => …), de læses som JSX.
 
 type LogEntry = { at: number; who: string; rev: number; fields: Record<string, string> };
 type Room = {
@@ -354,6 +362,158 @@ function musicTriggers(r: Room, patch: Record<string, unknown>) {
   }
 }
 
+// ---------- Personer ----------
+//
+// Tilskueren skriver ofte kun en del af navnet ("de morgan") og trykker så på et Google-forslag, som tastaturet ikke
+// altid kan se. Relæet finder de mest kendte personer, hvor alle ordene indgår i navnet.
+// Kilder: Wikipedia (dansk + engelsk, med sidevisninger = hvor kendt) og Wikidata (er det en person, navn, beskrivelse).
+
+type Person = { id: string; name: string; desc: string; score: number; whole: boolean };
+type PersonHit = { people: Person[]; weak: boolean };
+type WikiPage = { title: string; item: string; views: number };
+const personCache = new Map<string, { at: number; hit: PersonHit }>();
+
+async function wiki(host: string, params: Record<string, string>): Promise<Record<string, any>> {
+  const qs = new URLSearchParams({ action: 'query', format: 'json', formatversion: '2', ...params });
+  const res = await fetch(`https://${host}/w/api.php?${qs}`, { headers: { 'User-Agent': 'magic-relay/1' }, signal: AbortSignal.timeout(6000) });
+  if (!res.ok) throw new Error(`${host} ${res.status}`);
+  const d = (await res.json()) as Record<string, any>;
+  if (d.error) throw new Error(`${host} ${d.error.code}`);
+  return d;
+}
+
+async function wikiPages(lang: string, term: string, limit: number): Promise<WikiPage[]> {
+  const base = { generator: 'search', gsrsearch: term, gsrlimit: String(limit), gsrnamespace: '0', prop: 'pageprops|pageviews', ppprop: 'wikibase_item', pvipdays: '30' };
+  const pages = new Map<string, WikiPage>();
+  let more: Record<string, string> = {};
+  // Sidevisninger kan komme i flere bidder
+  for (let i = 0; i < 3; i++) {
+    let d: Record<string, any>;
+    try { d = await wiki(`${lang}.wikipedia.org`, { ...base, ...more }); } catch (e) { if (i) break; throw e; }
+    for (const p of d.query?.pages ?? []) {
+      const old = pages.get(p.title) ?? { title: String(p.title), item: '', views: 0 };
+      if (p.pageprops?.wikibase_item) old.item = p.pageprops.wikibase_item;
+      const v = Object.values(p.pageviews ?? {}).reduce((a: number, n) => a + (Number(n) || 0), 0);
+      old.views = Math.max(old.views, v);
+      pages.set(p.title, old);
+    }
+    if (!d.continue) break;
+    more = d.continue;
+  }
+  return [...pages.values()];
+}
+
+/** Søg i Wikidata blandt mennesker (P31 = Q5) */
+async function humans(term: string, limit: number): Promise<{ item: string; pageid: number }[]> {
+  const d = await wiki('www.wikidata.org', { list: 'search', srsearch: `haswbstatement:P31=Q5 ${term}`, srlimit: String(limit), srnamespace: '0', srprop: '', srinfo: '' });
+  return (d.query?.search ?? []).map((x: any) => ({ item: String(x.title), pageid: Number(x.pageid) }));
+}
+
+// Højst så mange fejl (slåfejl): 1 i korte ord, 2 i lange
+function near(a: string, b: string): boolean {
+  const max = a.length >= 8 ? 2 : a.length >= 4 ? 1 : 0;
+  if (Math.abs(a.length - b.length) > max) return false;
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return row[b.length] <= max;
+}
+
+/** 2 = alle ord indgår helt, 1 = sidste ord er kun begyndt, 0 = passer ikke */
+function nameMatch(q: string, name: string, fuzzy: boolean): number {
+  const all = words(name), ws = words(q);
+  if (!ws.length) return 0;
+  const whole = (k: string) => all.some((w) => w === k || (fuzzy && near(k, w)));
+  if (ws.every(whole)) return 2;
+  const last = ws[ws.length - 1];
+  return last.length >= 2 && ws.slice(0, -1).every(whole) && all.some((w) => w.startsWith(last)) ? 1 : 0;
+}
+
+async function searchPeople(qRaw: string): Promise<PersonHit> {
+  const q = normQ(qRaw), key = fold(q);
+  const cached = personCache.get(key);
+  if (cached && Date.now() - cached.at < SEARCH_TTL) return cached.hit;
+  let failed = 0;
+  const none = (e: unknown) => { failed++; console.log('person-fejl', q, String(e)); return []; };
+  const ws = words(q);
+  let hit: PersonHit = { people: [], weak: false };
+  for (const fuzzy of [false, true]) {
+    const term = ws.map((w) => (fuzzy && w.length >= 4 ? w + '~' : w)).join(' ');
+    const [en, da, wd] = await Promise.all([
+      wikiPages('en', term, 30).catch(none), wikiPages('da', term, 20).catch(none),
+      humans(term, 20).catch(none),
+    ]);
+    // Danske visninger vejer mest: tilskueren er dansk
+    const views = new Map<string, number>(), titles = new Map<string, string[]>();
+    for (const [list, k] of [[da, 8], [en, 1]] as const) for (const p of list) {
+      if (!p.item) continue;
+      views.set(p.item, (views.get(p.item) ?? 0) + p.views * k);
+      titles.set(p.item, [...(titles.get(p.item) ?? []), p.title.replace(/\s*\(.*\)$/, '')]);
+    }
+    const items = [...new Set([...da, ...en].filter((p) => p.item).map((p) => p.item).concat(wd.map((h) => h.item)))];
+    // Wikidata tager højst 50 ad gangen
+    const parts = [items.slice(0, 50), items.slice(50, 100)].filter((x) => x.length);
+    const entities: Record<string, any>[] = (await Promise.all(parts.map((ids) =>
+      wiki('www.wikidata.org', { action: 'wbgetentities', ids: ids.join('|'), props: 'info|labels|aliases|descriptions', languages: 'da|en' })
+        .then((d) => Object.values(d.entities ?? {}) as Record<string, any>[]).catch(none)))).flat();
+    // Kun mennesker: spørg med sidernes id
+    const human = new Set(wd.map((h) => h.item));
+    const ask = entities.filter((e) => e.pageid && !human.has(e.id)).map((e) => e.pageid);
+    await Promise.all([ask.slice(0, 40), ask.slice(40, 80)].filter((x) => x.length).map((ids) =>
+      humans('pageid:' + ids.join('|'), 50).then((l) => l.forEach((h) => human.add(h.item))).catch(none)));
+    const people: Person[] = [];
+    for (const e of entities) {
+      if (!human.has(e.id)) continue;
+      const labels = [e.labels?.da?.value, ...(titles.get(e.id) ?? []), e.labels?.en?.value].filter(Boolean) as string[];
+      const aliases = [...(e.aliases?.da ?? []), ...(e.aliases?.en ?? [])].map((a: any) => String(a.value));
+      if (!labels.length) continue;
+      const own = Math.max(...labels.map((l) => nameMatch(q, l, fuzzy)));
+      const alias = Math.max(0, ...aliases.map((l) => nameMatch(q, l, fuzzy)));
+      const m = Math.max(own, alias);
+      if (!m) continue;
+      const score = (1 + (views.get(e.id) ?? 0)) * (m === 2 ? 4 : 1) * (own === m ? 1 : 0.5);
+      people.push({ id: e.id, name: labels[0], desc: String(e.descriptions?.da?.value ?? e.descriptions?.en?.value ?? ''), score, whole: m === 2 });
+    }
+    people.sort((a, b) => b.score - a.score);
+    // Er ordet selv noget mere kendt end personen (Paris, hest), er gættet svagt
+    const thing = Math.max(0, ...[...views].filter(([id]) => !human.has(id) && (titles.get(id) ?? []).some((t) => fold(t) === key)).map(([, v]) => v));
+    hit = { people: people.slice(0, 6), weak: !people[0]?.whole || thing * 4 > people[0].score };
+    if (people.length) break;
+  }
+  if (!hit.people.length && failed) throw new Error('person search failed');
+  if (!failed) { personCache.set(key, { at: Date.now(), hit }); trim(personCache, 500); }
+  return hit;
+}
+
+// Skriver "person" i rummet, medmindre en nyere søgning er kommet imens.
+async function resolvePerson(r: Room, q: string, at: number) {
+  let hit: PersonHit = { people: [], weak: false };
+  try { hit = await searchPeople(q); } catch { /* ok: false */ }
+  const cur = atOf(r.state.person);
+  if (cur !== null && cur > at) return;
+  const g = r.state.google as { q?: unknown } | undefined;
+  if (!g || typeof g.q !== 'string' || normQ(g.q) !== q) return; // nulstillet eller ny søgning
+  const alts = hit.people.map(({ id, name, desc }) => ({ id, name, desc: desc.slice(0, 80) }));
+  const p = alts[0];
+  // full: de skrev hele navnet, så der er intet at gætte
+  apply(r, { person: p ? { q, at, ok: true, ...p, full: fold(p.name) === fold(q), weak: hit.weak, alts } : { q, at, ok: false, alts } }, 'person');
+}
+
+function personTriggers(r: Room, patch: Record<string, unknown>) {
+  const g = patch.google as { q?: unknown; at?: unknown; via?: unknown } | null | undefined;
+  if (!g || typeof g !== 'object' || g.via === 'cursor' || typeof g.q !== 'string') return;
+  const q = normQ(g.q), n = words(q).length;
+  if (fold(q).length < 3 || n < 1 || n > 5 || /\d/.test(q)) return;
+  const at = typeof g.at === 'number' ? g.at : Date.now();
+  const cur = r.state.person as { q?: string; ok?: boolean; at?: number } | undefined;
+  // retur + luk giver samme tekst to gange: behold (også et bud, magikeren selv har valgt)
+  if (cur && cur.q === q && cur.ok && at - (cur.at ?? 0) < 10 * 60_000) return;
+  void resolvePerson(r, q, at);
+}
+
 export async function handle(req: Request): Promise<Response> {
   const url = new URL(req.url);
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
@@ -376,6 +536,11 @@ export async function handle(req: Request): Promise<Response> {
     catch { return json({ ok: false, q: normQ(q), tracks: [] }, 502); }
   }
   if (url.pathname === '/music/audio') return audioResponse(url);
+  if (url.pathname === '/person/search') {
+    const q = normQ(url.searchParams.get('q') || '');
+    try { const h = await searchPeople(q); return json({ ok: true, q, weak: h.weak, people: h.people.map(({ id, name, desc }) => ({ id, name, desc })) }); }
+    catch { return json({ ok: false, q, weak: false, people: [] }, 502); }
+  }
   const m = url.pathname.match(/^\/r\/([a-zA-Z0-9-]{3,40})(\/events)?\/?$/);
   if (!m) return json({ error: 'not found' }, 404);
   const id = m[1].toLowerCase();
@@ -406,6 +571,7 @@ export async function handle(req: Request): Promise<Response> {
     markSeen(r, who, 'skriver');
     apply(r, patch as Record<string, unknown>, who);
     musicTriggers(r, patch as Record<string, unknown>);
+    personTriggers(r, patch as Record<string, unknown>);
     if (Math.random() < 0.05) sweep();
     return json({ rev: r.rev, state: r.state });
   }
@@ -415,8 +581,13 @@ export async function handle(req: Request): Promise<Response> {
 Bun.serve({ port: Number(Bun.env.PORT || 3000), idleTimeout: 255, fetch: handle });
 console.log('magic relay klar på port', Bun.env.PORT || 3000);
 
-// Selvtest i loggen ved start: viser, at sangsøgning og lyd virker herfra
+// Selvtest i loggen ved start: viser, at person- og sangsøgning og lyd virker herfra
 void (async () => {
+  for (const q of ['de morgan', 'mikkelsen', 'einstein', 'augustus de morgan', 'agustus morgan', 'paris', 'margrethe', 'messi', 'jordan', 'hest', 'mads mik', 'kennedy', 'blinding lights', 'h c andersen', 'shakespear']) {
+    const t0 = Date.now();
+    try { const h = await searchPeople(q); console.log('person-test', q, '->', h.weak ? '(svagt)' : '', h.people.map((p) => `${p.name} [${p.desc}] ${Math.round(p.score)}`).join(' | '), `${Date.now() - t0} ms`); }
+    catch (e) { console.log('person-test', q, 'FEJL', String(e)); }
+  }
   for (const q of ['blind', 'shape of y', 'shape of you ed sheeran', 'bohem', 'dancing q', 'ed sheeran', 'viva la', 'hjem fra', 'mr brightsde']) {
     try { console.log('musik-test', q, '->', (await searchMusic(q, 5)).map((t) => `${t.title} / ${t.artist} [${t.id}]`).join(' | ')); }
     catch (e) { console.log('musik-test', q, 'FEJL', String(e)); }

@@ -130,6 +130,7 @@ iOS sætter hjemmeskærm-apps på pause i baggrunden. Hver app henter derfor den
 |---|---|
 | `GET /r/:kode` | Hent rummets tilstand |
 | `POST /r/:kode` | Skriv felter, fx `{ "force": {...} }` |
+| `GET /person/search?q=…` | Kendte personer ud fra en del af navnet (feltet `person` laves selv ud fra `google`) |
 | `GET /r/:kode/events` | Live-opdateringer (Server-Sent Events) |
 
 - **Hukommelse:** alt ligger i hukommelsen og ryddes efter 7 dage uden brug. Genstartes serveren, sender apps selv deres seneste værdi igen.
